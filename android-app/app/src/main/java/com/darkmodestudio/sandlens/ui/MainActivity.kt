@@ -9,11 +9,15 @@ import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Bookmark
 import androidx.compose.material.icons.outlined.BookmarkBorder
 import androidx.compose.material.icons.outlined.Cloud
+import androidx.compose.material.icons.outlined.Download
+import androidx.compose.material.icons.outlined.Key
 import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material.icons.outlined.Share
 import androidx.compose.material3.CircularProgressIndicator
@@ -36,6 +40,7 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import coil3.ImageLoader
 import coil3.compose.AsyncImage
 import coil3.network.okhttp.OkHttpNetworkFetcherFactory
+import com.darkmodestudio.sandlens.core.media.OriginalDownloader
 import com.darkmodestudio.sandlens.core.media.ShareHelper
 import com.darkmodestudio.sandlens.core.network.MediaItem
 import com.darkmodestudio.sandlens.ui.components.*
@@ -62,6 +67,7 @@ fun SandLensApp(vm: DiscoverViewModel = viewModel()) {
     val savedIds = remember(saved) { saved.map { it.id }.toSet() }
     var tab by remember { mutableIntStateOf(0) }
     var sharingId by remember { mutableStateOf<String?>(null) }
+    var downloadingId by remember { mutableStateOf<String?>(null) }
     var toastMsg by remember { mutableStateOf<Pair<String, Boolean>?>(null) }
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
@@ -82,6 +88,25 @@ fun SandLensApp(vm: DiscoverViewModel = viewModel()) {
             sharingId = null
             res.onFailure { err ->
                 toastMsg = (err.message ?: "Share failed") to true
+            }
+        }
+    }
+
+    fun triggerOriginalDownload(item: MediaItem) {
+        if (downloadingId != null) return
+        downloadingId = item.id
+        scope.launch {
+            val res = OriginalDownloader.downloadOriginal(context, vm.api.http, item.fullUrl, item.title)
+            downloadingId = null
+            res.onSuccess { out ->
+                val sizeLabel = if (out.bytes >= 1_048_576) {
+                    String.format("%.1f MB", out.bytes / 1_048_576.0)
+                } else {
+                    "${out.bytes / 1024} KB"
+                }
+                toastMsg = "Saved original ($sizeLabel) to Pictures/SandLens" to false
+            }.onFailure { err ->
+                toastMsg = (err.message ?: "Original download failed") to true
             }
         }
     }
@@ -122,10 +147,23 @@ fun SandLensApp(vm: DiscoverViewModel = viewModel()) {
                             onValueChange = vm::onQueryChange,
                             placeholder = "Search HD photos, art, references...",
                             leadingIcon = Icons.Outlined.Search,
-                            onSearch = vm::search,
+                            onSearch = { vm.search() },
                             modifier = Modifier.weight(1f)
                         )
-                        TactilePrimaryButton(text = "Hunt", loading = state.loading, onClick = vm::search)
+                        TactilePrimaryButton(text = "Hunt", loading = state.loading, onClick = { vm.search() })
+                    }
+
+                    state.suggestedQuery?.let { sugg ->
+                        TactileSurface(elevation = TactileElevation.BASE, radius = SandTokens.RadiusMd) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text("Showing results for \"$sugg\"", fontSize = 12.sp, color = SandTokens.InkSecondary)
+                                TactileBadge("Auto-corrected")
+                            }
+                        }
                     }
 
                     if (state.error != null && state.items.isEmpty()) {
@@ -146,7 +184,9 @@ fun SandLensApp(vm: DiscoverViewModel = viewModel()) {
                                     item = item,
                                     imageLoader = imageLoader,
                                     isSaved = item.id in savedIds,
+                                    isDownloading = downloadingId == item.id,
                                     isSharing = sharingId == item.id,
+                                    onDownload = { triggerOriginalDownload(item) },
                                     onSave = { vm.toggleSave(item, item.id in savedIds) },
                                     onShare = { triggerShare(item) }
                                 )
@@ -187,7 +227,9 @@ fun SandLensApp(vm: DiscoverViewModel = viewModel()) {
                                     item = item,
                                     imageLoader = imageLoader,
                                     isSaved = true,
+                                    isDownloading = downloadingId == item.id,
                                     isSharing = sharingId == item.id,
+                                    onDownload = { triggerOriginalDownload(item) },
                                     onSave = { vm.toggleSave(item, true) },
                                     onShare = { triggerShare(item) }
                                 )
@@ -196,31 +238,38 @@ fun SandLensApp(vm: DiscoverViewModel = viewModel()) {
                     }
                 }
                 2 -> {
-                    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Column(
+                        modifier = Modifier.weight(1f).verticalScroll(rememberScrollState()),
+                        verticalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
                         TactileSurface(elevation = TactileElevation.BASE, radius = SandTokens.RadiusLg) {
                             Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                                Text("Edge Proxy URL (Optional)", fontWeight = FontWeight.SemiBold, color = SandTokens.InkPrimary)
+                                Text("Search Backends", fontWeight = FontWeight.SemiBold, color = SandTokens.InkPrimary)
                                 Text(
-                                    "Leave blank to query Openverse & Wikimedia directly, or paste your Vercel edge-proxy URL for Pexels, Unsplash, Pixabay & Google CSE.",
+                                    "Optional: paste a Vercel Edge Proxy or SearXNG JSON URL, or add a Google Custom Search key (API_KEY:CX) for general web & celebrity photos.",
                                     fontSize = 12.sp,
                                     color = SandTokens.InkSecondary
                                 )
-                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                                    TactileTextField(
-                                        value = state.proxyUrl,
-                                        onValueChange = vm::onProxyUrlChange,
-                                        placeholder = "https://sandlens-proxy.vercel.app",
-                                        leadingIcon = Icons.Outlined.Cloud,
-                                        modifier = Modifier.weight(1f)
-                                    )
-                                    TactilePrimaryButton(
-                                        text = "Save",
-                                        onClick = {
-                                            vm.saveProxyUrl()
-                                            toastMsg = "Proxy settings saved" to false
-                                        }
-                                    )
-                                }
+                                TactileTextField(
+                                    value = state.proxyUrl,
+                                    onValueChange = vm::onProxyUrlChange,
+                                    placeholder = "https://sandlens-proxy.vercel.app (or SearXNG)",
+                                    leadingIcon = Icons.Outlined.Cloud
+                                )
+                                TactileTextField(
+                                    value = state.googleCseCreds,
+                                    onValueChange = vm::onGoogleCseChange,
+                                    placeholder = "Google CSE API_KEY:CX (optional)",
+                                    leadingIcon = Icons.Outlined.Key
+                                )
+                                TactilePrimaryButton(
+                                    text = "Save Sources",
+                                    onClick = {
+                                        vm.saveSettings()
+                                        toastMsg = "Source settings saved" to false
+                                    },
+                                    modifier = Modifier.fillMaxWidth()
+                                )
                             }
                         }
 
@@ -238,7 +287,7 @@ fun SandLensApp(vm: DiscoverViewModel = viewModel()) {
                                         horizontalArrangement = Arrangement.SpaceBetween,
                                         verticalAlignment = Alignment.CenterVertically
                                     ) {
-                                        Column {
+                                        Column(modifier = Modifier.weight(1f)) {
                                             Text(h.source, fontWeight = FontWeight.SemiBold, color = SandTokens.InkPrimary)
                                             Text(
                                                 "${h.status} • ${h.ms} ms" + (h.detail?.let { " • $it" } ?: ""),
@@ -263,23 +312,33 @@ private fun MediaResultCard(
     item: MediaItem,
     imageLoader: ImageLoader,
     isSaved: Boolean,
+    isDownloading: Boolean,
     isSharing: Boolean,
+    onDownload: () -> Unit,
     onSave: () -> Unit,
     onShare: () -> Unit
 ) {
     TactileSurface(elevation = TactileElevation.RAISED, radius = SandTokens.RadiusLg) {
         Column(modifier = Modifier.padding(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            AsyncImage(
-                model = item.thumbUrl,
-                imageLoader = imageLoader,
-                contentDescription = item.title,
-                contentScale = ContentScale.Crop,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(140.dp)
-                    .clip(RoundedCornerShape(SandTokens.RadiusMd))
-                    .background(SandTokens.InsetLayer)
-            )
+            Box {
+                AsyncImage(
+                    model = item.thumbUrl,
+                    imageLoader = imageLoader,
+                    contentDescription = item.title,
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(140.dp)
+                        .clip(RoundedCornerShape(SandTokens.RadiusMd))
+                        .background(SandTokens.InsetLayer)
+                )
+                if (item.width > 0 && item.height > 0) {
+                    TactileBadge(
+                        text = "${item.width}×${item.height}",
+                        modifier = Modifier.align(Alignment.TopEnd).padding(6.dp)
+                    )
+                }
+            }
             Text(
                 item.title,
                 maxLines = 1,
@@ -295,18 +354,34 @@ private fun MediaResultCard(
             ) {
                 TactileBadge(item.source)
                 Row {
-                    IconButton(onClick = onSave, modifier = Modifier.size(36.dp)) {
+                    IconButton(onClick = onDownload, enabled = !isDownloading, modifier = Modifier.size(32.dp)) {
+                        if (isDownloading) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(14.dp),
+                                color = SandTokens.TealPrimary,
+                                strokeWidth = 2.dp
+                            )
+                        } else {
+                            Icon(
+                                Icons.Outlined.Download,
+                                contentDescription = "Download original",
+                                tint = SandTokens.TealPrimary,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+                    }
+                    IconButton(onClick = onSave, modifier = Modifier.size(32.dp)) {
                         Icon(
                             if (isSaved) Icons.Outlined.Bookmark else Icons.Outlined.BookmarkBorder,
                             contentDescription = "Save",
                             tint = SandTokens.TealPrimary,
-                            modifier = Modifier.size(20.dp)
+                            modifier = Modifier.size(18.dp)
                         )
                     }
-                    IconButton(onClick = onShare, enabled = !isSharing, modifier = Modifier.size(36.dp)) {
+                    IconButton(onClick = onShare, enabled = !isSharing, modifier = Modifier.size(32.dp)) {
                         if (isSharing) {
                             CircularProgressIndicator(
-                                modifier = Modifier.size(16.dp),
+                                modifier = Modifier.size(14.dp),
                                 color = SandTokens.TealPrimary,
                                 strokeWidth = 2.dp
                             )
@@ -315,7 +390,7 @@ private fun MediaResultCard(
                                 Icons.Outlined.Share,
                                 contentDescription = "Share",
                                 tint = SandTokens.TealPrimary,
-                                modifier = Modifier.size(20.dp)
+                                modifier = Modifier.size(18.dp)
                             )
                         }
                     }

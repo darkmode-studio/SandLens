@@ -16,6 +16,8 @@ import kotlinx.coroutines.launch
 data class DiscoverUiState(
     val query: String = "",
     val proxyUrl: String = "",
+    val googleCseCreds: String = "",
+    val suggestedQuery: String? = null,
     val loading: Boolean = false,
     val loadingMore: Boolean = false,
     val page: Int = 1,
@@ -31,7 +33,10 @@ class DiscoverViewModel(app: Application) : AndroidViewModel(app) {
     private val prefs = app.getSharedPreferences("sandlens_prefs", Context.MODE_PRIVATE)
 
     private val _state = MutableStateFlow(
-        DiscoverUiState(proxyUrl = prefs.getString("proxy_url", "").orEmpty())
+        DiscoverUiState(
+            proxyUrl = prefs.getString("proxy_url", "").orEmpty(),
+            googleCseCreds = prefs.getString("google_cse_creds", "").orEmpty()
+        )
     )
     val state: StateFlow<DiscoverUiState> = _state.asStateFlow()
 
@@ -48,20 +53,47 @@ class DiscoverViewModel(app: Application) : AndroidViewModel(app) {
         _state.update { it.copy(proxyUrl = url) }
     }
 
-    fun saveProxyUrl() {
-        val clean = _state.value.proxyUrl.trim()
-        prefs.edit().putString("proxy_url", clean).apply()
-        _state.update { it.copy(proxyUrl = clean) }
+    fun onGoogleCseChange(creds: String) {
+        _state.update { it.copy(googleCseCreds = creds) }
     }
 
-    fun search() {
-        val q = _state.value.query.trim()
+    fun saveSettings() {
+        val cleanProxy = _state.value.proxyUrl.trim()
+        val cleanCse = _state.value.googleCseCreds.trim()
+        prefs.edit()
+            .putString("proxy_url", cleanProxy)
+            .putString("google_cse_creds", cleanCse)
+            .apply()
+        _state.update { it.copy(proxyUrl = cleanProxy, googleCseCreds = cleanCse) }
+    }
+
+    fun search(overrideQuery: String? = null) {
+        val q = (overrideQuery ?: _state.value.query).trim()
         if (q.isEmpty()) return
         searchJob?.cancel()
         searchJob = viewModelScope.launch {
-            _state.update { it.copy(loading = true, loadingMore = false, page = 1, error = null) }
-            runCatching { api.search(q, page = 1, proxyBaseUrl = _state.value.proxyUrl) }
+            _state.update {
+                it.copy(
+                    query = q,
+                    loading = true,
+                    loadingMore = false,
+                    page = 1,
+                    suggestedQuery = null,
+                    error = null
+                )
+            }
+            runCatching {
+                api.search(
+                    query = q,
+                    page = 1,
+                    proxyBaseUrl = _state.value.proxyUrl,
+                    googleCseCreds = _state.value.googleCseCreds
+                )
+            }
                 .onSuccess { res ->
+                    val statusSummary = res.health.joinToString(" • ") { h ->
+                        "${h.source}: ${if (h.status == "error") h.detail ?: "err" else "${h.count}"}"
+                    }
                     _state.update {
                         it.copy(
                             loading = false,
@@ -69,7 +101,8 @@ class DiscoverViewModel(app: Application) : AndroidViewModel(app) {
                             hasMore = res.results.size >= 10,
                             items = res.results,
                             health = res.health,
-                            error = if (res.results.isEmpty()) "No results found" else null
+                            suggestedQuery = res.suggestedQuery,
+                            error = if (res.results.isEmpty()) "No results found ($statusSummary)" else null
                         )
                     }
                 }
@@ -81,12 +114,19 @@ class DiscoverViewModel(app: Application) : AndroidViewModel(app) {
 
     fun loadMore() {
         val cur = _state.value
-        val q = cur.query.trim()
+        val q = (cur.suggestedQuery ?: cur.query).trim()
         if (q.isEmpty() || cur.loading || cur.loadingMore || !cur.hasMore) return
         val nextPage = cur.page + 1
         searchJob = viewModelScope.launch {
             _state.update { it.copy(loadingMore = true) }
-            runCatching { api.search(q, page = nextPage, proxyBaseUrl = cur.proxyUrl) }
+            runCatching {
+                api.search(
+                    query = q,
+                    page = nextPage,
+                    proxyBaseUrl = cur.proxyUrl,
+                    googleCseCreds = cur.googleCseCreds
+                )
+            }
                 .onSuccess { res ->
                     val existing = cur.items.map { it.fullUrl }.toHashSet()
                     val added = res.results.filter { existing.add(it.fullUrl) }

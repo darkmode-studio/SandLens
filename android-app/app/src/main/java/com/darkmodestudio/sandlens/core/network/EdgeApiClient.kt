@@ -1,5 +1,6 @@
 package com.darkmodestudio.sandlens.core.network
 
+import com.darkmodestudio.sandlens.core.media.OriginalUrlRules
 import com.darkmodestudio.sandlens.core.security.PublicInternetDns
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
@@ -46,12 +47,13 @@ data class SearchResponse(
     val page: Int,
     val count: Int,
     val results: List<MediaItem> = emptyList(),
-    val health: List<SourceHealth> = emptyList()
+    val health: List<SourceHealth> = emptyList(),
+    val suggestedQuery: String? = null
 )
 
 class EdgeApiClient {
     companion object {
-        const val USER_AGENT = "SandLens/1.0 (+https://github.com/darkmode-studio/SandLens; Android)"
+        const val USER_AGENT = "SandLens/1.1 (+https://github.com/darkmode-studio/SandLens; Android)"
     }
 
     private val json = Json { ignoreUnknownKeys = true }
@@ -65,45 +67,125 @@ class EdgeApiClient {
             chain.proceed(req)
         }
         .connectTimeout(8, TimeUnit.SECONDS)
-        .readTimeout(12, TimeUnit.SECONDS)
-        .callTimeout(15, TimeUnit.SECONDS)
+        .readTimeout(15, TimeUnit.SECONDS)
+        .callTimeout(20, TimeUnit.SECONDS)
         .build()
 
-    suspend fun search(query: String, page: Int = 1, proxyBaseUrl: String = ""): SearchResponse =
-        withContext(Dispatchers.IO) {
-            val cleanProxy = proxyBaseUrl.trim().trimEnd('/')
-            if (cleanProxy.startsWith("https://") && !cleanProxy.contains("your-sandlens-proxy")) {
-                val encoded = URLEncoder.encode(query.trim(), "UTF-8")
-                val req = Request.Builder()
-                    .url("$cleanProxy/api/search?q=$encoded&page=$page")
-                    .header("Accept", "application/json")
-                    .get()
-                    .build()
-                val body = http.newCall(req).awaitText()
-                return@withContext json.decodeFromString(SearchResponse.serializer(), body)
+    suspend fun search(
+        query: String,
+        page: Int = 1,
+        proxyBaseUrl: String = "",
+        googleCseCreds: String = ""
+    ): SearchResponse = withContext(Dispatchers.IO) {
+        val trimmed = query.trim()
+        val cleanProxy = proxyBaseUrl.trim().trimEnd('/')
+
+        // 1. Custom Vercel Edge Proxy or SearXNG JSON instance
+        if (cleanProxy.startsWith("https://") && !cleanProxy.contains("your-sandlens-proxy")) {
+            if (cleanProxy.contains("searx") || cleanProxy.endsWith("/search")) {
+                return@withContext searchSearxng(cleanProxy, trimmed, page)
             }
-            searchDirectOfficialApis(query.trim(), page)
+            val encoded = URLEncoder.encode(trimmed, "UTF-8")
+            val req = Request.Builder()
+                .url("$cleanProxy/api/search?q=$encoded&page=$page")
+                .header("Accept", "application/json")
+                .get()
+                .build()
+            val body = http.newCall(req).awaitText()
+            return@withContext json.decodeFromString(SearchResponse.serializer(), body)
         }
 
-    private suspend fun searchDirectOfficialApis(query: String, page: Int): SearchResponse = coroutineScope {
+        // 2. Direct official JSON APIs (Openverse + Wikimedia + optional Google CSE API_KEY:CX)
+        val initial = searchDirectOfficialApis(trimmed, page, googleCseCreds)
+        if (initial.results.isNotEmpty() || page > 1) return@withContext initial
+
+        // 3. Fuzzy spelling correction via Wikipedia Search API when 0 results
+        val suggestion = fetchWikipediaSuggestion(trimmed)
+        if (suggestion != null && !suggestion.equals(trimmed, ignoreCase = true)) {
+            val retried = searchDirectOfficialApis(suggestion, page, googleCseCreds)
+            return@withContext retried.copy(suggestedQuery = suggestion)
+        }
+        initial
+    }
+
+    private suspend fun searchDirectOfficialApis(
+        query: String,
+        page: Int,
+        googleCseCreds: String
+    ): SearchResponse = coroutineScope {
         val ovJob = async { timed("Openverse") { fetchOpenverse(query, page) } }
         val wmJob = async { timed("Wikimedia") { fetchWikimedia(query, page) } }
-        val (ovItems, ovHealth) = ovJob.await()
-        val (wmItems, wmHealth) = wmJob.await()
+        val gcseParts = googleCseCreds.trim().split(":", limit = 2)
+        val gcseJob = if (gcseParts.size == 2 && gcseParts[0].isNotBlank() && gcseParts[1].isNotBlank()) {
+            async { timed("Google CSE") { fetchGoogleCse(query, page, gcseParts[0].trim(), gcseParts[1].trim()) } }
+        } else null
+
+        val all = buildList {
+            gcseJob?.let { add(it.await()) }
+            add(wmJob.await())
+            add(ovJob.await())
+        }
 
         val seen = HashSet<String>()
         val merged = ArrayList<MediaItem>()
-        for (item in ovItems + wmItems) {
-            if (seen.add(item.fullUrl)) merged.add(item)
+        for ((items, _) in all) {
+            for (item in items) {
+                if (seen.add(item.fullUrl)) merged.add(item)
+            }
         }
         SearchResponse(
             query = query,
             page = page,
             count = merged.size,
             results = merged,
-            health = listOf(ovHealth, wmHealth)
+            health = all.map { it.second }
         )
     }
+
+    private suspend fun searchSearxng(baseUrl: String, query: String, page: Int): SearchResponse {
+        val t0 = System.currentTimeMillis()
+        val encoded = URLEncoder.encode(query, "UTF-8")
+        val endpoint = if (baseUrl.endsWith("/search")) baseUrl else "$baseUrl/search"
+        val req = Request.Builder()
+            .url("$endpoint?q=$encoded&categories=images&format=json&pageno=$page")
+            .header("Accept", "application/json")
+            .get()
+            .build()
+        val root = json.parseToJsonElement(http.newCall(req).awaitText()).jsonObject
+        val arr = root["results"]?.jsonArray ?: JsonArray(emptyList())
+        val items = arr.mapNotNull { el ->
+            val obj = el.jsonObject
+            val rawFull = obj["img_src"]?.jsonPrimitive?.contentOrNull?.takeIf { it.startsWith("https://") }
+                ?: return@mapNotNull null
+            val full = OriginalUrlRules.upgrade(rawFull)
+            val thumb = obj["thumbnail_src"]?.jsonPrimitive?.contentOrNull?.takeIf { it.startsWith("https://") } ?: rawFull
+            MediaItem(
+                id = "sx_${full.hashCode()}",
+                title = obj["title"]?.jsonPrimitive?.contentOrNull?.ifBlank { query } ?: query,
+                thumbUrl = thumb,
+                previewUrl = thumb,
+                fullUrl = full,
+                pageUrl = obj["url"]?.jsonPrimitive?.contentOrNull?.takeIf { it.startsWith("https://") } ?: full,
+                source = obj["engine"]?.jsonPrimitive?.contentOrNull ?: "SearXNG"
+            )
+        }.distinctBy { it.fullUrl }
+        return SearchResponse(
+            query = query,
+            page = page,
+            count = items.size,
+            results = items,
+            health = listOf(SourceHealth("SearXNG", if (items.isNotEmpty()) "ok" else "empty", System.currentTimeMillis() - t0, items.size))
+        )
+    }
+
+    private suspend fun fetchWikipediaSuggestion(query: String): String? = runCatching {
+        val encoded = URLEncoder.encode(query, "UTF-8")
+        val url = "https://en.wikipedia.org/w/api.php?action=query&format=json&list=search&srsearch=$encoded&srinfo=suggestion&srlimit=3"
+        val root = json.parseToJsonElement(http.newCall(Request.Builder().url(url).get().build()).awaitText()).jsonObject
+        val sugg = root["query"]?.jsonObject?.get("searchinfo")?.jsonObject?.get("suggestion")?.jsonPrimitive?.contentOrNull
+        if (!sugg.isNullOrBlank()) return@runCatching sugg
+        root["query"]?.jsonObject?.get("search")?.jsonArray?.firstOrNull()?.jsonObject?.get("title")?.jsonPrimitive?.contentOrNull
+    }.getOrNull()
 
     private suspend fun timed(name: String, block: suspend () -> List<MediaItem>): Pair<List<MediaItem>, SourceHealth> {
         val t0 = System.currentTimeMillis()
@@ -113,6 +195,33 @@ class EdgeApiClient {
             items to SourceHealth(name, status, System.currentTimeMillis() - t0, items.size)
         } catch (e: Exception) {
             emptyList<MediaItem>() to SourceHealth(name, "error", System.currentTimeMillis() - t0, 0, e.message)
+        }
+    }
+
+    private suspend fun fetchGoogleCse(q: String, page: Int, apiKey: String, cx: String): List<MediaItem> {
+        val start = (page - 1) * 10 + 1
+        val url = "https://www.googleapis.com/customsearch/v1?key=${URLEncoder.encode(apiKey, "UTF-8")}" +
+            "&cx=${URLEncoder.encode(cx, "UTF-8")}&q=${URLEncoder.encode(q, "UTF-8")}&searchType=image&num=10&start=$start"
+        val root = json.parseToJsonElement(http.newCall(Request.Builder().url(url).get().build()).awaitText()).jsonObject
+        val arr = root["items"]?.jsonArray ?: return emptyList()
+        return arr.mapIndexedNotNull { idx, el ->
+            val it = el.jsonObject
+            val rawFull = it["link"]?.jsonPrimitive?.contentOrNull?.takeIf { it.startsWith("https://") } ?: return@mapIndexedNotNull null
+            val full = OriginalUrlRules.upgrade(rawFull)
+            val img = it["image"]?.jsonObject
+            val thumb = img?.get("thumbnailLink")?.jsonPrimitive?.contentOrNull?.takeIf { it.startsWith("https://") } ?: rawFull
+            MediaItem(
+                id = "gcse_${start}_$idx",
+                title = it["title"]?.jsonPrimitive?.contentOrNull?.ifBlank { q } ?: q,
+                thumbUrl = thumb,
+                previewUrl = thumb,
+                fullUrl = full,
+                pageUrl = img?.get("contextLink")?.jsonPrimitive?.contentOrNull?.takeIf { it.startsWith("https://") } ?: full,
+                width = img?.get("width")?.jsonPrimitive?.intOrNull ?: 0,
+                height = img?.get("height")?.jsonPrimitive?.intOrNull ?: 0,
+                mime = it["mime"]?.jsonPrimitive?.contentOrNull ?: "image/jpeg",
+                source = "Google CSE"
+            )
         }
     }
 
@@ -127,8 +236,9 @@ class EdgeApiClient {
         val arr = root["results"]?.jsonArray ?: return emptyList()
         return arr.mapNotNull { el ->
             val obj = el.jsonObject
-            val full = obj["url"]?.jsonPrimitive?.contentOrNull?.takeIf { it.startsWith("https://") } ?: return@mapNotNull null
-            val thumb = obj["thumbnail"]?.jsonPrimitive?.contentOrNull?.takeIf { it.startsWith("https://") } ?: full
+            val rawFull = obj["url"]?.jsonPrimitive?.contentOrNull?.takeIf { it.startsWith("https://") } ?: return@mapNotNull null
+            val full = OriginalUrlRules.upgrade(rawFull)
+            val thumb = obj["thumbnail"]?.jsonPrimitive?.contentOrNull?.takeIf { it.startsWith("https://") } ?: rawFull
             val id = obj["id"]?.jsonPrimitive?.contentOrNull ?: full.hashCode().toString()
             MediaItem(
                 id = "ov_$id",
