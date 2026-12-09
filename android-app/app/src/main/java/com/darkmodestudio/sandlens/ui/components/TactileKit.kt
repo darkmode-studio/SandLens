@@ -10,6 +10,8 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
@@ -25,8 +27,10 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -111,9 +115,11 @@ fun TactileTextField(
     placeholder: String,
     modifier: Modifier = Modifier,
     leadingIcon: ImageVector? = null,
-    errorText: String? = null
+    errorText: String? = null,
+    onSearch: (() -> Unit)? = null
 ) {
     var focused by remember { mutableStateOf(false) }
+    val keyboard = LocalSoftwareKeyboardController.current
     val borderColor = when {
         errorText != null -> SandTokens.ErrorTerracotta
         focused -> SandTokens.TealPrimary
@@ -151,6 +157,16 @@ fun TactileTextField(
                         value = value,
                         onValueChange = onValueChange,
                         singleLine = true,
+                        keyboardOptions = KeyboardOptions(
+                            imeAction = if (onSearch != null) ImeAction.Search else ImeAction.Done
+                        ),
+                        keyboardActions = KeyboardActions(
+                            onSearch = {
+                                keyboard?.hide()
+                                onSearch?.invoke()
+                            },
+                            onDone = { keyboard?.hide() }
+                        ),
                         textStyle = TextStyle(color = SandTokens.InkPrimary, fontSize = 15.sp),
                         cursorBrush = SolidColor(SandTokens.TealPrimary),
                         modifier = Modifier
@@ -176,6 +192,29 @@ fun TactileBadge(text: String, modifier: Modifier = Modifier) {
             .padding(horizontal = 10.dp, vertical = 4.dp)
     ) {
         Text(text, color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+    }
+}
+
+@Composable
+fun TactileToast(text: String, isError: Boolean, onDismiss: () -> Unit, modifier: Modifier = Modifier) {
+    TactileSurface(
+        modifier = modifier
+            .fillMaxWidth()
+            .clickable { onDismiss() },
+        elevation = TactileElevation.RAISED,
+        radius = SandTokens.RadiusMd
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(if (isError) SandTokens.ErrorTerracotta else SandTokens.TealPrimary)
+                .padding(horizontal = 14.dp, vertical = 10.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(text, color = Color.White, fontSize = 13.sp, modifier = Modifier.weight(1f))
+            Text("Dismiss", color = Color.White.copy(alpha = 0.85f), fontSize = 12.sp, fontWeight = FontWeight.Bold)
+        }
     }
 }
 
