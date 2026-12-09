@@ -16,9 +16,9 @@ android {
         applicationId = "com.darkmodestudio.sandlens"
         minSdk = 28
         targetSdk = 35
-        versionCode = 1
-        versionName = "1.0.0"
-        buildConfigField("String", "EDGE_BASE_URL", "\"https://your-sandlens-proxy.vercel.app\"")
+        versionCode = 2
+        versionName = "1.2.0"
+        buildConfigField("String", "EDGE_BASE_URL", "\"\"")
     }
 
     signingConfigs {
@@ -34,9 +34,8 @@ android {
 
     buildTypes {
         release {
-            isMinifyEnabled = true
-            isShrinkResources = true
-            proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
+            isMinifyEnabled = false
+            isShrinkResources = false
             val relSig = signingConfigs.getByName("release")
             signingConfig = if (relSig.storeFile != null) relSig else signingConfigs.getByName("debug")
         }

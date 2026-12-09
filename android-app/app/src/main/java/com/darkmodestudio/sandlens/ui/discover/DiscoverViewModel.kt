@@ -6,6 +6,8 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.darkmodestudio.sandlens.core.network.EdgeApiClient
 import com.darkmodestudio.sandlens.core.network.MediaItem
+import com.darkmodestudio.sandlens.core.network.OrientationFilter
+import com.darkmodestudio.sandlens.core.network.SizeFilter
 import com.darkmodestudio.sandlens.core.network.SourceHealth
 import com.darkmodestudio.sandlens.data.local.AppDatabase
 import com.darkmodestudio.sandlens.data.local.SavedMediaEntity
@@ -17,11 +19,14 @@ data class DiscoverUiState(
     val query: String = "",
     val proxyUrl: String = "",
     val googleCseCreds: String = "",
+    val sizeFilter: SizeFilter = SizeFilter.ALL,
+    val orientationFilter: OrientationFilter = OrientationFilter.ANY,
     val suggestedQuery: String? = null,
     val loading: Boolean = false,
     val loadingMore: Boolean = false,
     val page: Int = 1,
     val hasMore: Boolean = false,
+    val rawItems: List<MediaItem> = emptyList(),
     val items: List<MediaItem> = emptyList(),
     val health: List<SourceHealth> = emptyList(),
     val error: String? = null
@@ -57,6 +62,43 @@ class DiscoverViewModel(app: Application) : AndroidViewModel(app) {
         _state.update { it.copy(googleCseCreds = creds) }
     }
 
+    fun setSizeFilter(filter: SizeFilter) {
+        _state.update { cur ->
+            val filtered = applyFilters(cur.rawItems, filter, cur.orientationFilter)
+            cur.copy(sizeFilter = filter, items = filtered)
+        }
+        if (_state.value.query.isNotBlank()) {
+            search()
+        }
+    }
+
+    fun setOrientationFilter(filter: OrientationFilter) {
+        _state.update { cur ->
+            val filtered = applyFilters(cur.rawItems, cur.sizeFilter, filter)
+            cur.copy(orientationFilter = filter, items = filtered)
+        }
+    }
+
+    private fun applyFilters(
+        list: List<MediaItem>,
+        size: SizeFilter,
+        orient: OrientationFilter
+    ): List<MediaItem> = list.filter { item ->
+        val maxDim = maxOf(item.width, item.height)
+        val sizeOk = when (size) {
+            SizeFilter.ALL -> true
+            else -> maxDim == 0 || maxDim >= size.minLongEdge
+        }
+        val orientOk = when (orient) {
+            OrientationFilter.ANY -> true
+            OrientationFilter.PORTRAIT -> item.height > item.width && item.height > 0
+            OrientationFilter.LANDSCAPE -> item.width > item.height && item.width > 0
+            OrientationFilter.SQUARE -> item.width > 0 && item.height > 0 &&
+                kotlin.math.abs(item.width - item.height) <= (maxDim * 0.15f)
+        }
+        sizeOk && orientOk
+    }
+
     fun saveSettings() {
         val cleanProxy = _state.value.proxyUrl.trim()
         val cleanCse = _state.value.googleCseCreds.trim()
@@ -82,27 +124,31 @@ class DiscoverViewModel(app: Application) : AndroidViewModel(app) {
                     error = null
                 )
             }
+            val cur = _state.value
             runCatching {
                 api.search(
                     query = q,
                     page = 1,
-                    proxyBaseUrl = _state.value.proxyUrl,
-                    googleCseCreds = _state.value.googleCseCreds
+                    sizeFilter = cur.sizeFilter,
+                    proxyBaseUrl = cur.proxyUrl,
+                    googleCseCreds = cur.googleCseCreds
                 )
             }
                 .onSuccess { res ->
                     val statusSummary = res.health.joinToString(" • ") { h ->
                         "${h.source}: ${if (h.status == "error") h.detail ?: "err" else "${h.count}"}"
                     }
-                    _state.update {
-                        it.copy(
+                    _state.update { s ->
+                        val filtered = applyFilters(res.results, s.sizeFilter, s.orientationFilter)
+                        s.copy(
                             loading = false,
                             page = 1,
                             hasMore = res.results.size >= 10,
-                            items = res.results,
+                            rawItems = res.results,
+                            items = filtered,
                             health = res.health,
                             suggestedQuery = res.suggestedQuery,
-                            error = if (res.results.isEmpty()) "No results found ($statusSummary)" else null
+                            error = if (filtered.isEmpty()) "No results found ($statusSummary)" else null
                         )
                     }
                 }
@@ -123,19 +169,22 @@ class DiscoverViewModel(app: Application) : AndroidViewModel(app) {
                 api.search(
                     query = q,
                     page = nextPage,
+                    sizeFilter = cur.sizeFilter,
                     proxyBaseUrl = cur.proxyUrl,
                     googleCseCreds = cur.googleCseCreds
                 )
             }
                 .onSuccess { res ->
-                    val existing = cur.items.map { it.fullUrl }.toHashSet()
+                    val existing = cur.rawItems.map { it.fullUrl }.toHashSet()
                     val added = res.results.filter { existing.add(it.fullUrl) }
-                    _state.update {
-                        it.copy(
+                    _state.update { s ->
+                        val combinedRaw = s.rawItems + added
+                        s.copy(
                             loadingMore = false,
                             page = nextPage,
                             hasMore = added.isNotEmpty(),
-                            items = it.items + added,
+                            rawItems = combinedRaw,
+                            items = applyFilters(combinedRaw, s.sizeFilter, s.orientationFilter),
                             health = res.health
                         )
                     }
