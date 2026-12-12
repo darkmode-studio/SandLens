@@ -23,10 +23,35 @@ export interface SourceHealth {
   detail?: string;
 }
 
-const TIMEOUT_MS = 6500;
+type SizeFilter = 'all' | 'hd' | 'qhd' | 'uhd';
+type OrientationFilter = 'any' | 'portrait' | 'landscape' | 'square';
+
+const TIMEOUT_MS = 5500;
 
 function isHttps(url: unknown): url is string {
   return typeof url === 'string' && url.startsWith('https://');
+}
+
+function normalizeSize(raw: unknown): SizeFilter {
+  const v = String(raw ?? 'all').toLowerCase();
+  if (v === 'hd' || v === 'qhd' || v === 'uhd') return v;
+  return 'all';
+}
+
+function normalizeOrientation(raw: unknown): OrientationFilter {
+  const v = String(raw ?? 'any').toLowerCase();
+  if (v === 'portrait' || v === 'landscape' || v === 'square') return v;
+  return 'any';
+}
+
+function normalizeDedupKey(url: string): string {
+  try {
+    const u = new URL(url);
+    ['utm_source', 'utm_medium', 'utm_campaign', 'ref'].forEach((p) => u.searchParams.delete(p));
+    return u.toString();
+  } catch {
+    return url;
+  }
 }
 
 async function fetchJson(url: string, headers: Record<string, string> = {}) {
@@ -35,7 +60,7 @@ async function fetchJson(url: string, headers: Record<string, string> = {}) {
   try {
     const res = await fetch(url, {
       headers: {
-        'User-Agent': 'SandLensEdge/1.0 (+https://github.com/darkmode-studio/SandLens)',
+        'User-Agent': 'SandLensEdge/1.1 (+https://github.com/darkmode-studio/SandLens)',
         Accept: 'application/json',
         ...headers,
       },
@@ -49,8 +74,16 @@ async function fetchJson(url: string, headers: Record<string, string> = {}) {
   }
 }
 
-async function searchOpenverse(q: string, page: number): Promise<MediaItem[]> {
-  const url = `https://api.openverse.org/v1/images/?q=${encodeURIComponent(q)}&page=${page}&page_size=20`;
+async function searchOpenverse(q: string, page: number, orientation: OrientationFilter): Promise<MediaItem[]> {
+  const aspect =
+    orientation === 'portrait'
+      ? '&aspect_ratio=tall'
+      : orientation === 'landscape'
+        ? '&aspect_ratio=wide'
+        : orientation === 'square'
+          ? '&aspect_ratio=square'
+          : '';
+  const url = `https://api.openverse.org/v1/images/?q=${encodeURIComponent(q)}&page=${page}&page_size=20${aspect}`;
   const data = await fetchJson(url);
   return (data.results ?? [])
     .filter((r: any) => isHttps(r.url))
@@ -99,9 +132,92 @@ async function searchWikimedia(q: string, page: number): Promise<MediaItem[]> {
     .filter((x): x is MediaItem => x !== null);
 }
 
-async function searchPexels(q: string, page: number, key?: string): Promise<MediaItem[]> {
+async function searchWallhaven(
+  q: string,
+  page: number,
+  size: SizeFilter,
+  orientation: OrientationFilter
+): Promise<MediaItem[]> {
+  const atleast =
+    size === 'hd'
+      ? '&atleast=1920x1080'
+      : size === 'qhd'
+        ? '&atleast=2560x1440'
+        : size === 'uhd'
+          ? '&atleast=3840x2160'
+          : '';
+  const ratios =
+    orientation === 'portrait'
+      ? '&ratios=portrait'
+      : orientation === 'landscape'
+        ? '&ratios=landscape'
+        : orientation === 'square'
+          ? '&ratios=1x1'
+          : '';
+  const url = `https://wallhaven.cc/api/v1/search?q=${encodeURIComponent(q)}&page=${page}&purity=100${atleast}${ratios}`;
+  const data = await fetchJson(url);
+  return (data.data ?? [])
+    .filter((w: any) => isHttps(w.path))
+    .map((w: any) => {
+      const thumb = isHttps(w.thumbs?.large)
+        ? w.thumbs.large
+        : isHttps(w.thumbs?.original)
+          ? w.thumbs.original
+          : w.path;
+      return {
+        id: `wh_${w.id}`,
+        title: `${q} #${w.id}`,
+        thumbUrl: thumb,
+        previewUrl: isHttps(w.thumbs?.original) ? w.thumbs.original : thumb,
+        fullUrl: w.path,
+        pageUrl: isHttps(w.url) ? w.url : w.path,
+        width: Number(w.dimension_x) || 0,
+        height: Number(w.dimension_y) || 0,
+        mime: w.file_type || 'image/jpeg',
+        source: 'Wallhaven',
+      } as MediaItem;
+    });
+}
+
+async function searchNasa(q: string, page: number): Promise<MediaItem[]> {
+  const url = `https://images-api.nasa.gov/search?q=${encodeURIComponent(q)}&media_type=image&page=${page}&page_size=20`;
+  const data = await fetchJson(url);
+  const items = data?.collection?.items ?? [];
+  return items
+    .map((it: any) => {
+      const meta = it.data?.[0];
+      const thumbLink = (it.links ?? []).find((l: any) => l.rel === 'preview' && isHttps(l.href))?.href;
+      if (!thumbLink || !meta?.nasa_id) return null;
+      const full = thumbLink.replace(/~thumb\.jpg$/i, '~orig.jpg').replace(/~medium\.jpg$/i, '~orig.jpg');
+      const preview = thumbLink.replace(/~thumb\.jpg$/i, '~medium.jpg');
+      return {
+        id: `nasa_${meta.nasa_id}`,
+        title: meta.title || q,
+        thumbUrl: thumbLink,
+        previewUrl: isHttps(preview) ? preview : thumbLink,
+        fullUrl: isHttps(full) ? full : thumbLink,
+        pageUrl: `https://images.nasa.gov/details/${encodeURIComponent(meta.nasa_id)}`,
+        width: 0,
+        height: 0,
+        mime: 'image/jpeg',
+        source: 'NASA',
+        author: meta.photographer || meta.center || undefined,
+      } as MediaItem;
+    })
+    .filter((x: MediaItem | null): x is MediaItem => x !== null);
+}
+
+async function searchPexels(
+  q: string,
+  page: number,
+  size: SizeFilter,
+  orientation: OrientationFilter,
+  key?: string
+): Promise<MediaItem[]> {
   if (!key) throw new Error('UNCONFIGURED');
-  const url = `https://api.pexels.com/v1/search?query=${encodeURIComponent(q)}&page=${page}&per_page=20`;
+  const orientParam = orientation !== 'any' ? `&orientation=${orientation}` : '';
+  const sizeParam = size === 'uhd' ? '&size=large' : size === 'qhd' || size === 'hd' ? '&size=medium' : '';
+  const url = `https://api.pexels.com/v1/search?query=${encodeURIComponent(q)}&page=${page}&per_page=20${orientParam}${sizeParam}`;
   const data = await fetchJson(url, { Authorization: key });
   return (data.photos ?? [])
     .filter((p: any) => isHttps(p.src?.original || p.src?.large2x))
@@ -124,9 +240,20 @@ async function searchPexels(q: string, page: number, key?: string): Promise<Medi
     });
 }
 
-async function searchUnsplash(q: string, page: number, key?: string): Promise<MediaItem[]> {
+async function searchUnsplash(
+  q: string,
+  page: number,
+  orientation: OrientationFilter,
+  key?: string
+): Promise<MediaItem[]> {
   if (!key) throw new Error('UNCONFIGURED');
-  const url = `https://api.unsplash.com/search/photos?query=${encodeURIComponent(q)}&page=${page}&per_page=20`;
+  const orientParam =
+    orientation === 'square'
+      ? '&orientation=squarish'
+      : orientation !== 'any'
+        ? `&orientation=${orientation}`
+        : '';
+  const url = `https://api.unsplash.com/search/photos?query=${encodeURIComponent(q)}&page=${page}&per_page=20${orientParam}`;
   const data = await fetchJson(url, { Authorization: `Client-ID ${key}` });
   return (data.results ?? [])
     .filter((p: any) => isHttps(p.urls?.raw || p.urls?.full))
@@ -149,9 +276,23 @@ async function searchUnsplash(q: string, page: number, key?: string): Promise<Me
     });
 }
 
-async function searchPixabay(q: string, page: number, key?: string): Promise<MediaItem[]> {
+async function searchPixabay(
+  q: string,
+  page: number,
+  size: SizeFilter,
+  orientation: OrientationFilter,
+  key?: string
+): Promise<MediaItem[]> {
   if (!key) throw new Error('UNCONFIGURED');
-  const url = `https://pixabay.com/api/?key=${encodeURIComponent(key)}&q=${encodeURIComponent(q)}&page=${page}&per_page=20&image_type=photo&safesearch=true`;
+  const orientParam =
+    orientation === 'portrait'
+      ? '&orientation=vertical'
+      : orientation === 'landscape'
+        ? '&orientation=horizontal'
+        : '';
+  const minWidth =
+    size === 'uhd' ? '&min_width=2160' : size === 'qhd' ? '&min_width=1440' : size === 'hd' ? '&min_width=1080' : '';
+  const url = `https://pixabay.com/api/?key=${encodeURIComponent(key)}&q=${encodeURIComponent(q)}&page=${page}&per_page=20&image_type=photo&safesearch=true${orientParam}${minWidth}`;
   const data = await fetchJson(url);
   return (data.hits ?? [])
     .filter((p: any) => isHttps(p.largeImageURL || p.webformatURL))
@@ -174,10 +315,18 @@ async function searchPixabay(q: string, page: number, key?: string): Promise<Med
     });
 }
 
-async function searchGoogleCse(q: string, page: number, key?: string, cx?: string): Promise<MediaItem[]> {
+async function searchGoogleCse(
+  q: string,
+  page: number,
+  size: SizeFilter,
+  key?: string,
+  cx?: string
+): Promise<MediaItem[]> {
   if (!key || !cx) throw new Error('UNCONFIGURED');
   const start = (page - 1) * 10 + 1;
-  const url = `https://www.googleapis.com/customsearch/v1?key=${encodeURIComponent(key)}&cx=${encodeURIComponent(cx)}&q=${encodeURIComponent(q)}&searchType=image&num=10&start=${start}`;
+  const imgSize =
+    size === 'uhd' ? '&imgSize=huge' : size === 'qhd' ? '&imgSize=xxlarge' : size === 'hd' ? '&imgSize=xlarge' : '';
+  const url = `https://www.googleapis.com/customsearch/v1?key=${encodeURIComponent(key)}&cx=${encodeURIComponent(cx)}&q=${encodeURIComponent(q)}&searchType=image&num=10&start=${start}${imgSize}`;
   const data = await fetchJson(url);
   return (data.items ?? [])
     .filter((it: any) => isHttps(it.link))
@@ -203,17 +352,22 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
 
   const q = String(req.query.q ?? '').trim();
   const page = Math.max(1, Number(req.query.page ?? 1) || 1);
+  const size = normalizeSize(req.query.size);
+  const orientation = normalizeOrientation(req.query.orientation);
+
   if (!q) {
     return res.status(400).json({ error: 'Missing query parameter q' });
   }
 
   const providers: Array<{ name: string; run: () => Promise<MediaItem[]> }> = [
-    { name: 'Openverse', run: () => searchOpenverse(q, page) },
+    { name: 'Wallhaven', run: () => searchWallhaven(q, page, size, orientation) },
+    { name: 'Openverse', run: () => searchOpenverse(q, page, orientation) },
     { name: 'Wikimedia', run: () => searchWikimedia(q, page) },
-    { name: 'Pexels', run: () => searchPexels(q, page, process.env.PEXELS_API_KEY) },
-    { name: 'Unsplash', run: () => searchUnsplash(q, page, process.env.UNSPLASH_ACCESS_KEY) },
-    { name: 'Pixabay', run: () => searchPixabay(q, page, process.env.PIXABAY_API_KEY) },
-    { name: 'Google CSE', run: () => searchGoogleCse(q, page, process.env.GOOGLE_CSE_KEY, process.env.GOOGLE_CSE_CX) },
+    { name: 'NASA', run: () => searchNasa(q, page) },
+    { name: 'Pexels', run: () => searchPexels(q, page, size, orientation, process.env.PEXELS_API_KEY) },
+    { name: 'Unsplash', run: () => searchUnsplash(q, page, orientation, process.env.UNSPLASH_ACCESS_KEY) },
+    { name: 'Pixabay', run: () => searchPixabay(q, page, size, orientation, process.env.PIXABAY_API_KEY) },
+    { name: 'Google CSE', run: () => searchGoogleCse(q, page, size, process.env.GOOGLE_CSE_KEY, process.env.GOOGLE_CSE_CX) },
   ];
 
   const settled = await Promise.all(
@@ -248,11 +402,16 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
   const results: MediaItem[] = [];
   for (const s of settled) {
     for (const item of s.items) {
-      if (!seen.has(item.fullUrl)) {
-        seen.add(item.fullUrl);
+      const key = normalizeDedupKey(item.fullUrl);
+      if (!seen.has(key)) {
+        seen.add(key);
         results.push(item);
       }
     }
+  }
+
+  if (size !== 'all') {
+    results.sort((a, b) => b.width * b.height - a.width * a.height);
   }
 
   if (results.length > 0) {
