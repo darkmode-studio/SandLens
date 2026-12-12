@@ -91,6 +91,7 @@ class EdgeApiClient {
         query: String,
         page: Int = 1,
         sizeFilter: SizeFilter = SizeFilter.ALL,
+        orientationFilter: OrientationFilter = OrientationFilter.ANY,
         proxyBaseUrl: String = "",
         googleCseCreds: String = ""
     ): SearchResponse = withContext(Dispatchers.IO) {
@@ -102,8 +103,10 @@ class EdgeApiClient {
                 return@withContext searchSearxng(cleanProxy, trimmed, page)
             }
             val encoded = URLEncoder.encode(trimmed, "UTF-8")
+            val sizeParam = sizeFilter.name.lowercase()
+            val orientParam = orientationFilter.name.lowercase()
             val req = Request.Builder()
-                .url("$cleanProxy/api/search?q=$encoded&page=$page")
+                .url("$cleanProxy/api/search?q=$encoded&page=$page&size=$sizeParam&orientation=$orientParam")
                 .header("Accept", "application/json")
                 .get()
                 .build()
