@@ -4,6 +4,9 @@ on:
     branches: [ main, master ]
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -35,3 +38,16 @@ jobs:
         with:
           name: sandlens-apks
           path: android-app/app/build/outputs/apk/**/*.apk
+      - name: Publish GitHub Release
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ci-latest
+          name: SandLens Latest APK
+          body: |
+            Automated Android APK build for **SandLens** (commit `${{ github.sha }}`).
+          files: android-app/app/build/outputs/apk/**/*.apk
+          prerelease: true
+          fail_on_unmatched_files: true
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
